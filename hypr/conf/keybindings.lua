@@ -54,7 +54,7 @@ hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("swayosd-client --brightness ra
 hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("swayosd-client --brightness lower"), { repeating = true })
 
 -- Kept from the old config, even though it overlaps the locked mic-mute bind above.
-hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("[ -f /tmp/mic_lock ] || (touch /tmp/mic_lock; swayosd-client --input-volume mute-toggle; sleep 0.2; rm -f /tmp/mic_lock)"))
+hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("pactl set-source-mute alsa_input.pci-0000_03_00.6.analog-stereo toggle && swayosd-client --input-volume mute-toggle"), { locked = true })
 
 -- Screenshots
 local screenshotSelection = [[mkdir -p ~/Pictures/Screenshots && grim -g "$(slurp)" - | tee ~/Pictures/Screenshots/Screenshot_$(date +'%Y-%m-%d_%H-%M-%S').png | wl-copy]]
