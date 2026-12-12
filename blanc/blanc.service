@@ -1,0 +1,18 @@
+[Unit]
+Description=Blanc VPN (Xray native TUN)
+Documentation=https://github.com/XTLS/Xray-core
+After=network-online.target systemd-resolved.service
+Wants=network-online.target systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -format=json -c /etc/blanc/config.json
+ExecStopPost=-/usr/bin/resolvectl revert blanc-tun
+ExecStopPost=-/usr/bin/ip link delete blanc-tun
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target

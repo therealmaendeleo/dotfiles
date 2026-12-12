@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""
+blanc — локальный менеджер Blanc VPN для Xray (native TUN).
+
+Что делает:
+  * тянет подписку Blanc и парсит vless:// ссылки;
+  * генерирует Xray JSON с TUN, DNS, balancer и observatory;
+  * управляет локациями через Xray API без перезапуска сервиса;
+  * проверяет локации через временный SOCKS (без root).
+
+Зависимости: python3 (stdlib), xray, curl, systemd.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+APP = "blanc"
+HOME = Path.home()
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / APP
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / APP
+INSTALLER = Path(__file__).resolve().parent / "install.sh"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+PROFILES_FILE = DATA_DIR / "profiles.json"
+GENERATED_CONFIG = CACHE_DIR / "config.json"
+
+SERVICE = "blanc.service"
+SERVICE_PATH = Path("/etc/systemd/system") / SERVICE
+CONFIG_PATH = Path("/etc/blanc/config.json")
+API_HOST = "127.0.0.1"
+API_PORT = 10085
+API_ADDR = f"{API_HOST}:{API_PORT}"
+
+
+def _find_xray() -> str:
+    override = os.environ.get("BLANC_XRAY")
+    if override:
+        return override
+    for candidate in ("/usr/local/bin/xray", str(DATA_DIR / "xray"), "/usr/bin/xray"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("xray") or "/usr/bin/xray"
+
+
+XRAY = _find_xray()
+SYSTEMD = "/usr/bin/systemctl"
+IP_URLS = ("https://ifconfig.me", "https://api.ipify.org", "https://icanhazip.com")
+PROBE_URLS = ("https://ifconfig.me", "https://api.ipify.org", "https://icanhazip.com")
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def die(message: str, code: int = 1) -> None:
+    eprint(f"blanc: {message}")
+    sys.exit(code)
+
+
+def ensure_dirs() -> None:
+    for directory in (DATA_DIR, CACHE_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+
+
+def load_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except Exception as exc:  # noqa: BLE001
+        die(f"не читается {path}: {exc}")
+
+
+def save_json(path: Path, data, mode: int = 0o600) -> None:
+    ensure_dirs()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def free_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((API_HOST, 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def wait_port(port: int, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((API_HOST, port), timeout=0.25):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def api_available() -> bool:
+    return wait_port(API_PORT, timeout=0.3)
+
+
+def wait_api(timeout: float = 10.0) -> bool:
+    return wait_port(API_PORT, timeout=timeout)
+
+
+def run(cmd: list[str], *, check: bool = False, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=capture, text=True, check=check)
+
+
+def xray_api(*args: str) -> subprocess.CompletedProcess:
+    return run([XRAY, "api", *args, "-s", API_ADDR])
+
+
+def xray_version() -> str:
+    try:
+        res = run([XRAY, "version"])
+    except FileNotFoundError:
+        return "не найден"
+    for line in (res.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("Xray "):
+            return line.split(" (", 1)[0]
+    return "?"
+
+
+def systemctl_is_active() -> str:
+    try:
+        res = run([SYSTEMD, "is-active", SERVICE])
+        return (res.stdout or "").strip() or "unknown"
+    except FileNotFoundError:
+        return "systemctl не найден"
+
+
+def config_exists() -> bool:
+    """Проверяет /etc/blanc/config.json, не падая на правах каталога."""
+    try:
+        os.stat(CONFIG_PATH)
+        return True
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        # /etc/blanc может быть 700 root: не можем отличить «нет файла»
+        # от «нет доступа». Пусть окончательно решает запуск сервиса.
+        return True
+
+
+def external_ip() -> str | None:
+    for url in IP_URLS:
+        try:
+            res = run(["curl", "-fsS", "--max-time", "6", url])
+            if res.returncode == 0:
+                value = (res.stdout or "").strip()
+                if value:
+                    return value
+        except FileNotFoundError:
+            return None
+    return None
+
+
+def amnezia_active() -> bool:
+    try:
+        return run([SYSTEMD, "is-active", "--quiet", "AmneziaVPN.service"]).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def wireguard_links() -> str:
+    try:
+        res = run(["ip", "-brief", "link", "show"])
+    except FileNotFoundError:
+        return ""
+    lines = []
+    for line in (res.stdout or "").splitlines():
+        parts = line.split()
+        name = parts[0] if parts else ""
+        if re.match(r"^(awg|wg|amnezia)", name, re.IGNORECASE):
+            lines.append(line.strip())
+    return "\n".join(lines)
+
+
+def tun_default_route() -> str:
+    try:
+        res = run(["ip", "route", "show", "default"])
+    except FileNotFoundError:
+        return ""
+    for line in (res.stdout or "").splitlines():
+        if "dev blanc-tun" in line:
+            return line.strip()
+    return ""
+
+
+def wait_tun(timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if tun_default_route():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def dns_summary() -> str:
+    try:
+        res = run(["resolvectl", "status"])
+    except FileNotFoundError:
+        return "resolvectl не найден"
+    wanted: list[str] = []
+    for line in (res.stdout or "").splitlines():
+        if any(key in line for key in ("DNS Servers:", "Current DNS Server:", "DNS Domain:")):
+            wanted.append(line.strip())
+    return "; ".join(wanted[:6]) if wanted else "n/a"
+
+
+# ---------------------------------------------------------------------------
+# subscription / vless parsing
+# ---------------------------------------------------------------------------
+
+def fetch_subscription(url: str) -> str:
+    try:
+        res = run(["curl", "-fsSL", "--max-time", "30", "-A", "blanc/1.0", url])
+        if res.returncode == 0:
+            return res.stdout
+        raise RuntimeError((res.stderr or "").strip() or f"curl exit {res.returncode}")
+    except FileNotFoundError:
+        request = urllib.request.Request(url, headers={"User-Agent": "blanc/1.0"})
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            return response.read().decode("utf-8", "replace")
+
+
+def decode_subscription(text: str) -> str:
+    stripped = text.strip()
+    if "://" in stripped:
+        return stripped
+    compact = re.sub(r"\s+", "", stripped)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(compact + "=" * (-len(compact) % 4)).decode("utf-8", "replace")
+            if "://" in decoded:
+                return decoded
+        except Exception:  # noqa: BLE001
+            continue
+    return stripped
+
+
+def parse_vless(uri: str, tag: str) -> dict:
+    parsed = urllib.parse.urlsplit(uri.strip())
+    if parsed.scheme.lower() != "vless":
+        raise ValueError("это не vless:// ссылка")
+    query = {key: values[0] for key, values in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    host = parsed.hostname
+    port = parsed.port or 443
+    uuid = urllib.parse.unquote(parsed.username or "")
+    if not host or not uuid:
+        raise ValueError("в ссылке нет host или uuid")
+    name = urllib.parse.unquote(parsed.fragment) or f"{host}:{port}"
+    key = hashlib.sha256(f"{name}|{host}|{port}".encode()).hexdigest()[:16]
+
+    security = (query.get("security") or "none").lower()
+    network = (query.get("type") or "tcp").lower()
+    flow = query.get("flow") or ""
+
+    user = {"id": uuid, "encryption": query.get("encryption") or "none"}
+    if flow:
+        user["flow"] = flow
+
+    stream: dict = {"network": network, "security": security}
+
+    if security == "reality":
+        stream["realitySettings"] = {
+            "serverName": query.get("sni") or host,
+            "fingerprint": query.get("fp") or "chrome",
+            "publicKey": query.get("pbk") or "",
+            "shortId": query.get("sid") or "",
+            "spiderX": query.get("spx") or "/",
+        }
+    elif security == "tls":
+        tls_settings = {
+            "serverName": query.get("sni") or host,
+            "fingerprint": query.get("fp") or "chrome",
+            "allowInsecure": query.get("allowInsecure") in ("1", "true"),
+        }
+        if query.get("alpn"):
+            tls_settings["alpn"] = [item for item in query["alpn"].split(",") if item]
+        stream["tlsSettings"] = tls_settings
+
+    if network == "ws":
+        stream["wsSettings"] = {
+            "path": query.get("path") or "/",
+            "host": query.get("host") or query.get("sni") or host,
+        }
+    elif network == "grpc":
+        stream["grpcSettings"] = {"serviceName": query.get("serviceName") or ""}
+    elif network in ("h2", "http"):
+        stream["network"] = "h2"
+        stream["httpSettings"] = {
+            "path": query.get("path") or "/",
+            "host": [query.get("host") or query.get("sni") or host],
+        }
+    elif network == "tcp" and query.get("headerType") == "http":
+        stream["tcpSettings"] = {
+            "header": {
+                "type": "http",
+                "request": {
+                    "path": [query.get("path") or "/"],
+                    "headers": {"Host": [query.get("host") or query.get("sni") or host]},
+                },
+            }
+        }
+
+    outbound = {
+        "tag": tag,
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": host, "port": port, "users": [user]}]},
+        "streamSettings": stream,
+    }
+    return {
+        "tag": tag,
+        "name": name,
+        "key": key,
+        "host": host,
+        "port": port,
+        "security": security,
+        "network": network,
+        "outbound": outbound,
+    }
+
+
+def parse_profiles(text: str) -> list[dict]:
+    profiles: list[dict] = []
+    for index, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or not line.lower().startswith("vless://"):
+            continue
+        tag = f"loc-{len(profiles) + 1:02d}"
+        try:
+            profiles.append(parse_vless(line, tag))
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"blanc: пропускаю ссылку {index}: {exc}")
+    if not profiles:
+        die("в подписке не найдено ни одной vless-ссылки")
+    return profiles
+
+
+def load_profiles() -> list[dict]:
+    data = load_json(PROFILES_FILE, {}) or {}
+    profiles = data.get("profiles", [])
+    if not profiles:
+        die("нет профилей; сначала запусти: blanc update")
+    return profiles
+
+
+def resolve_profile(profiles: list[dict], target: str) -> dict:
+    if target.isdigit():
+        number = int(target)
+        if not 1 <= number <= len(profiles):
+            die(f"нет локации с номером {number}")
+        return profiles[number - 1]
+    needle = target.lower()
+    matches = [
+        profile
+        for profile in profiles
+        if needle == profile["tag"].lower() or needle in profile["name"].lower()
+    ]
+    if not matches:
+        die(f"локация не найдена: {target}")
+    if len(matches) > 1:
+        print("Несколько совпадений:")
+        for profile in matches:
+            print(f"  {profile['tag']}  {profile['name']}")
+        die("уточни номер или тег")
+    return matches[0]
+
+
+# ---------------------------------------------------------------------------
+# config generation
+# ---------------------------------------------------------------------------
+
+def build_config(profiles: list[dict], single_tag: str | None = None) -> dict:
+    proxy_outbounds = [profile["outbound"] for profile in profiles]
+    base_outbounds = [
+        {"tag": "block", "protocol": "blackhole", "settings": {}},
+        {"tag": "direct", "protocol": "freedom", "settings": {}},
+        {"tag": "dns-out", "protocol": "dns", "settings": {}},
+    ]
+
+    if single_tag:
+        selected = next(profile for profile in profiles if profile["tag"] == single_tag)
+        outbounds = base_outbounds + [selected["outbound"]]
+        dns_rule = {"type": "field", "inboundTag": ["dns-query"], "outboundTag": single_tag}
+        final_rule = {"type": "field", "network": "tcp,udp", "outboundTag": single_tag}
+        balancers: list[dict] = []
+        observatory = None
+    else:
+        outbounds = base_outbounds + proxy_outbounds
+        dns_rule = {"type": "field", "inboundTag": ["dns-query"], "balancerTag": "proxy"}
+        final_rule = {"type": "field", "network": "tcp,udp", "balancerTag": "proxy"}
+        balancers = [
+            {
+                "tag": "proxy",
+                "selector": ["loc-"],
+                "fallbackTag": profiles[0]["tag"],
+                "strategy": {"type": "leastPing"},
+            }
+        ]
+        observatory = {
+            "subjectSelector": ["loc-"],
+            "probeUrl": "https://www.gstatic.com/generate_204",
+            "probeInterval": "5m",
+            "enableConcurrency": True,
+        }
+
+    config = {
+        "log": {"loglevel": "warning"},
+        "dns": {
+            "tag": "dns-query",
+            "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+            "queryStrategy": "UseIPv4",
+        },
+        "inbounds": [
+            {
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": {
+                    "name": "blanc-tun",
+                    "mtu": 1500,
+                    "gateway": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                    "autoSystemRoutingTable": ["0.0.0.0/0", "::/0"],
+                    "autoOutboundsInterface": "auto",
+                    "autoSystemDnsToGateway": True,
+                },
+                "sniffing": {
+                    "enabled": True,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": False,
+                },
+            },
+            {
+                "tag": "api-in",
+                "protocol": "dokodemo-door",
+                "listen": API_HOST,
+                "port": API_PORT,
+                "settings": {"address": API_HOST},
+            },
+        ],
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [
+                {"type": "field", "inboundTag": ["api-in"], "outboundTag": "api"},
+                dns_rule,
+                {"type": "field", "inboundTag": ["tun-in"], "port": 53, "outboundTag": "dns-out"},
+                {
+                    "type": "field",
+                    "ip": [
+                        "geoip:private",
+                        "169.254.0.0/16",
+                        "224.0.0.0/4",
+                        "255.255.255.255",
+                        "fe80::/10",
+                        "ff00::/8",
+                    ],
+                    "outboundTag": "direct",
+                },
+                {"type": "field", "ip": ["::/0"], "outboundTag": "block"},
+                final_rule,
+            ],
+            "balancers": balancers,
+        },
+        "api": {
+            "tag": "api",
+            "services": ["HandlerService", "LoggerService", "RoutingService", "StatsService"],
+        },
+        "policy": {
+            "system": {
+                "statsInboundUplink": True,
+                "statsInboundDownlink": True,
+            }
+        },
+    }
+    if observatory is not None:
+        config["observatory"] = observatory
+    return config
+
+
+def validate_config(config: dict, *, full: bool = False) -> None:
+    """Проверяет JSON через xray run -test.
+
+    Без root Xray не может создать TUN, поэтому для пользовательской проверки
+    TUN-вход подменяется на временный SOCKS. Настоящую проверку TUN делает
+    запуск blanc.service уже от root.
+    """
+    if not os.access(XRAY, os.X_OK):
+        die(
+            f"Xray не найден ({XRAY}); сначала запусти "
+            f"{INSTALLER.parent / 'setup.sh'} или установи Xray 26.11.9 вручную"
+        )
+    ensure_dirs()
+    test_config = copy.deepcopy(config)
+    if not full:
+        test_config["inbounds"] = [
+            {
+                "tag": "tun-in",
+                "protocol": "socks",
+                "listen": API_HOST,
+                "port": free_port(),
+                "settings": {"auth": "noauth", "udp": True},
+            },
+            {
+                "tag": "api-in",
+                "protocol": "dokodemo-door",
+                "listen": API_HOST,
+                "port": free_port(),
+                "settings": {"address": API_HOST},
+            },
+        ]
+
+    path = CACHE_DIR / "validate.json"
+    save_json(path, test_config)
+    try:
+        result = run([XRAY, "run", "-test", "-format=json", "-c", str(path)])
+    finally:
+        path.unlink(missing_ok=True)
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        die(f"Xray не принял конфиг:\n{detail}")
+
+
+# ---------------------------------------------------------------------------
+# selection / state
+# ---------------------------------------------------------------------------
+
+def save_selection(profiles: list[dict], profile: dict | None) -> None:
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    settings["selected_key"] = profile["key"] if profile else None
+    settings["selected_tag"] = profile["tag"] if profile else None
+    settings["selected_name"] = profile["name"] if profile else "auto"
+    save_json(SETTINGS_FILE, settings)
+
+
+def apply_selection(tag: str | None) -> bool:
+    if not wait_api(5.0):
+        return False
+    if tag:
+        result = xray_api("bo", "-b", "proxy", tag)
+    else:
+        result = xray_api("bo", "-b", "proxy", "-r")
+    return result.returncode == 0
+
+
+def apply_saved_selection(settings: dict | None = None) -> None:
+    settings = settings or load_json(SETTINGS_FILE, {}) or {}
+    tag = settings.get("selected_tag")
+    if apply_selection(tag):
+        name = settings.get("selected_name") or ("auto" if not tag else tag)
+        print(f"Активная локация: {name}")
+    elif tag:
+        print("Не удалось применить выбранную локацию; balancer будет использовать leastPing.")
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def cmd_update(args: argparse.Namespace) -> None:
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    url = args.url or settings.get("subscription_url")
+    if not url:
+        try:
+            url = input("Вставь URL подписки Blanc: ").strip()
+        except EOFError:
+            url = ""
+    if not url:
+        die("URL подписки не задан")
+
+    settings["subscription_url"] = url
+    text = decode_subscription(fetch_subscription(url))
+    profiles = parse_profiles(text)
+
+    old_key = settings.get("selected_key")
+    old_name = settings.get("selected_name")
+    old_tag = settings.get("selected_tag")
+    selected = None
+    if old_key:
+        selected = next((profile for profile in profiles if profile["key"] == old_key), None)
+    if selected is None and old_name and old_name != "auto":
+        selected = next((profile for profile in profiles if profile["name"] == old_name), None)
+    if selected is None and old_tag:
+        selected = next((profile for profile in profiles if profile["tag"] == old_tag), None)
+
+    settings["selected_key"] = selected["key"] if selected else None
+    settings["selected_tag"] = selected["tag"] if selected else None
+    settings["selected_name"] = selected["name"] if selected else "auto"
+
+    config = build_config(profiles)
+    validate_config(config)
+
+    save_json(PROFILES_FILE, {"updated_at": int(time.time()), "profiles": profiles})
+    save_json(SETTINGS_FILE, settings)
+    save_json(GENERATED_CONFIG, config)
+
+    print(f"Локаций: {len(profiles)}")
+    print(f"Конфиг:  {GENERATED_CONFIG}")
+
+    if args.no_install:
+        print("Установка пропущена (--no-install).")
+        return
+
+    if os.geteuid() == 0:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(GENERATED_CONFIG, CONFIG_PATH)
+        os.chmod(CONFIG_PATH, 0o600)
+    else:
+        result = run(
+            [
+                "sudo",
+                "install",
+                "-D",
+                "-m",
+                "600",
+                "-o",
+                "root",
+                "-g",
+                "root",
+                str(GENERATED_CONFIG),
+                str(CONFIG_PATH),
+            ]
+        )
+        if result.returncode != 0:
+            die(f"не удалось установить конфиг; запусти: sudo {INSTALLER}")
+
+    if not SERVICE_PATH.exists():
+        print(f"Сервис ещё не установлен. Запусти: sudo {INSTALLER}")
+        return
+
+    if systemctl_is_active() == "active":
+        print("Перезапускаю blanc.service...")
+        result = run(["sudo", SYSTEMD, "restart", SERVICE])
+        if result.returncode != 0:
+            die("не удалось перезапустить blanc.service")
+        apply_saved_selection(settings)
+    else:
+        print("blanc.service не запущен; новый конфиг применится при `blanc on`.")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    selected_key = settings.get("selected_key")
+    needle = (args.filter or "").lower()
+
+    print("  №   тег      локация")
+    for index, profile in enumerate(profiles, 1):
+        if needle and needle not in profile["name"].lower() and needle not in profile["tag"].lower():
+            continue
+        mark = "*" if profile["key"] == selected_key else " "
+        print(f"{mark} {index:2d}  {profile['tag']:<8} {profile['name']}")
+    if not selected_key:
+        print("\n* auto (leastPing) — если ни одна локация не выбрана вручную")
+
+
+def cmd_use(args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    settings = load_json(SETTINGS_FILE, {}) or {}
+
+    if args.target.lower() == "auto":
+        save_selection(profiles, None)
+        if apply_selection(None):
+            print("Режим: auto (leastPing)")
+        else:
+            print("Сохранено: auto. Применится при следующем запуске сервиса.")
+        return
+
+    profile = resolve_profile(profiles, args.target)
+    save_selection(profiles, profile)
+    if apply_selection(profile["tag"]):
+        print(f"Локация: {profile['name']}")
+    else:
+        print(f"Сохранено: {profile['name']}. Сервис не запущен — применится при `blanc on`.")
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    profiles_data = load_json(PROFILES_FILE, {}) or {}
+    profiles = profiles_data.get("profiles", [])
+
+    print(f"Сервис:   {systemctl_is_active()}")
+    print(f"Xray:     {xray_version()} ({XRAY})")
+    print(f"Выбрано:  {settings.get('selected_name') or 'auto'}")
+    print(f"Профилей: {len(profiles)}")
+
+    tun = run(["ip", "-brief", "addr", "show", "blanc-tun"])
+    if tun.returncode == 0 and (tun.stdout or "").strip():
+        print(f"TUN:      {(tun.stdout or '').strip()}")
+    else:
+        print("TUN:      нет")
+    print(f"Маршрут:  {tun_default_route() or 'нет'}")
+
+    if api_available():
+        result = xray_api("bi", "proxy")
+        text = (result.stdout or "").strip()
+        if text:
+            print("Balancer:")
+            for line in text.splitlines():
+                print(f"  {line}")
+    else:
+        print("API:      недоступен")
+
+    ip = external_ip()
+    print(f"IP:       {ip or 'не удалось определить'}")
+    print(f"DNS:      {dns_summary()}")
+
+    if amnezia_active():
+        print("Amnezia:  сервис активен (если поднят AWG-туннель, будет конфликт маршрутов)")
+    wg = wireguard_links()
+    if wg:
+        print("AWG/WG:   " + "; ".join(line.strip() for line in wg.splitlines()))
+
+
+def cmd_ping(_args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    selected_key = settings.get("selected_key")
+
+    def probe(profile: dict) -> tuple[dict, float | None, str | None]:
+        started = time.perf_counter()
+        try:
+            with socket.create_connection((profile["host"], profile["port"]), timeout=2.0):
+                return profile, (time.perf_counter() - started) * 1000, None
+        except OSError as exc:
+            return profile, None, str(exc)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(probe, profiles))
+
+    results.sort(key=lambda item: (item[1] is None, item[1] if item[1] is not None else 99999))
+    for profile, latency, _error in results:
+        mark = "*" if profile["key"] == selected_key else " "
+        if latency is None:
+            print(f"{mark} {profile['tag']}  timeout   {profile['name']}")
+        else:
+            print(f"{mark} {profile['tag']}  {latency:5.0f} ms  {profile['name']}")
+
+    print("\nЭто TCP-задержка до сервера. Полную проверку локации делает: blanc probe <номер>")
+
+
+def cmd_probe(args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    profile = resolve_profile(profiles, args.target)
+    port = free_port()
+    outbound = profile["outbound"]
+
+    config = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": API_HOST,
+                "port": port,
+                "settings": {"auth": "noauth", "udp": True},
+            }
+        ],
+        "outbounds": [outbound, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{"type": "field", "inboundTag": ["socks-in"], "outboundTag": outbound["tag"]}],
+        },
+    }
+
+    ensure_dirs()
+    path = CACHE_DIR / f"probe-{port}.json"
+    save_json(path, config)
+    process = subprocess.Popen(
+        [XRAY, "run", "-c", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        if not wait_port(port, timeout=6.0):
+            stderr = process.stderr.read() if process.poll() is not None else ""
+            die(f"Xray не запустился: {stderr.strip() or 'таймаут'}")
+        for url in PROBE_URLS:
+            result = run(
+                ["curl", "--socks5-hostname", f"{API_HOST}:{port}", "-fsS", "--max-time", "15", url]
+            )
+            value = (result.stdout or "").strip()
+            if result.returncode == 0 and value:
+                print(f"OK: {profile['name']} -> {value}")
+                return
+        die(f"локация не ответила: {profile['name']}")
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        path.unlink(missing_ok=True)
+
+
+def cmd_convert(args: argparse.Namespace) -> None:
+    link = args.link
+    if not link or link == "-":
+        link = sys.stdin.read().strip()
+    if not link:
+        die("передай vless:// ссылку")
+    profile = parse_vless(link, "loc-01")
+    print(json.dumps(profile["outbound"], ensure_ascii=False, indent=2))
+
+
+def cmd_export(args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    profile = resolve_profile(profiles, args.target)
+    print(json.dumps(build_config(profiles, single_tag=profile["tag"]), ensure_ascii=False, indent=2))
+
+
+def warn_conflicts() -> None:
+    wg = wireguard_links()
+    if wg:
+        eprint("blanc: обнаружены WireGuard/AWG интерфейсы, возможен конфликт маршрутов:")
+        for line in wg.splitlines():
+            eprint(f"  {line}")
+    elif amnezia_active():
+        eprint("blanc: AmneziaVPN.service активен, но AWG/WG-интерфейс не найден — конфликта маршрутов нет.")
+
+
+def cmd_on(_args: argparse.Namespace) -> None:
+    warn_conflicts()
+    if not SERVICE_PATH.exists():
+        die(f"сервис не установлен; запусти: sudo {INSTALLER}")
+    if not config_exists():
+        die("нет /etc/blanc/config.json; сначала запусти: blanc update")
+    result = run(["sudo", SYSTEMD, "start", SERVICE])
+    if result.returncode != 0:
+        die(f"не удалось запустить {SERVICE}")
+    if not wait_api(12.0):
+        die("сервис запущен, но API не отвечает; смотри: blanc log")
+    if not wait_tun(5.0):
+        die("TUN поднялся, но default-маршрут не переключился; смотри: blanc log")
+    apply_saved_selection()
+    print("Blanc VPN включён.")
+
+
+def cmd_off(_args: argparse.Namespace) -> None:
+    result = run(["sudo", SYSTEMD, "stop", SERVICE])
+    if result.returncode != 0:
+        die(f"не удалось остановить {SERVICE}")
+    print("Blanc VPN выключен.")
+
+
+def cmd_restart(_args: argparse.Namespace) -> None:
+    warn_conflicts()
+    if not SERVICE_PATH.exists():
+        die(f"сервис не установлен; запусти: sudo {INSTALLER}")
+    if not config_exists():
+        die("нет /etc/blanc/config.json; сначала запусти: blanc update")
+    result = run(["sudo", SYSTEMD, "restart", SERVICE])
+    if result.returncode != 0:
+        die(f"не удалось перезапустить {SERVICE}")
+    if not wait_api(12.0):
+        die("сервис перезапущен, но API не отвечает; смотри: blanc log")
+    if not wait_tun(5.0):
+        die("TUN поднялся, но default-маршрут не переключился; смотри: blanc log")
+    apply_saved_selection()
+    print("Blanc VPN перезапущен.")
+
+
+def cmd_ip(_args: argparse.Namespace) -> None:
+    ip = external_ip()
+    if not ip:
+        die("не удалось определить IP")
+    print(ip)
+
+
+def cmd_log(args: argparse.Namespace) -> None:
+    command = ["journalctl", "-u", SERVICE, "--no-pager", "-n", str(args.lines)]
+    if args.follow:
+        command.append("-f")
+        os.execvp("journalctl", command)
+    result = run(command)
+    if result.returncode != 0:
+        die("не удалось прочитать журнал; попробуй: sudo journalctl -u blanc")
+    print(result.stdout, end="")
+
+
+def cmd_menu(_args: argparse.Namespace) -> None:
+    profiles = load_profiles()
+    settings = load_json(SETTINGS_FILE, {}) or {}
+    selected_key = settings.get("selected_key")
+    lines = []
+    for index, profile in enumerate(profiles, 1):
+        mark = "*" if profile["key"] == selected_key else " "
+        lines.append(f"{mark} {index:2d}  {profile['name']}")
+
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        try:
+            result = subprocess.run(
+                ["rofi", "-dmenu", "-i", "-p", "Blanc VPN"],
+                input="\n".join(lines) + "\n",
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                selected = result.stdout.strip()
+                number = re.match(r"^\*\s*(\d+)", selected) or re.match(r"^\s*(\d+)", selected)
+                if number:
+                    cmd_use(argparse.Namespace(target=number.group(1)))
+            return
+        except FileNotFoundError:
+            pass
+
+    print("Выбери номер локации:")
+    for line in lines:
+        print(line)
+    try:
+        target = input("Номер: ").strip()
+    except EOFError:
+        target = ""
+    if target:
+        cmd_use(argparse.Namespace(target=target))
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="blanc", description="Blanc VPN manager (Xray TUN)")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    update = subparsers.add_parser("update", help="обновить подписку и конфиг")
+    update.add_argument("--url", help="URL подписки (иначе из settings.json или запрос)")
+    update.add_argument("--no-install", action="store_true", help="только сгенерировать конфиг")
+    update.set_defaults(func=cmd_update)
+
+    list_cmd = subparsers.add_parser("list", help="список локаций")
+    list_cmd.add_argument("filter", nargs="?", help="фильтр по названию или тегу")
+    list_cmd.set_defaults(func=cmd_list)
+
+    use = subparsers.add_parser("use", help="выбрать локацию")
+    use.add_argument("target", help="номер, тег, часть названия или auto")
+    use.set_defaults(func=cmd_use)
+
+    status = subparsers.add_parser("status", help="состояние VPN")
+    status.set_defaults(func=cmd_status)
+
+    ping = subparsers.add_parser("ping", help="TCP-задержки до всех серверов")
+    ping.set_defaults(func=cmd_ping)
+
+    probe = subparsers.add_parser("probe", help="проверить локацию через временный SOCKS")
+    probe.add_argument("target", help="номер, тег или часть названия")
+    probe.set_defaults(func=cmd_probe)
+
+    convert = subparsers.add_parser("convert", help="vless:// -> Xray outbound JSON")
+    convert.add_argument("link", nargs="?", help="vless://... (или - для stdin)")
+    convert.set_defaults(func=cmd_convert)
+
+    export = subparsers.add_parser("export", help="полный JSON для одной локации")
+    export.add_argument("target", help="номер, тег или часть названия")
+    export.set_defaults(func=cmd_export)
+
+    on = subparsers.add_parser("on", help="включить VPN")
+    on.set_defaults(func=cmd_on)
+    off = subparsers.add_parser("off", help="выключить VPN")
+    off.set_defaults(func=cmd_off)
+    restart = subparsers.add_parser("restart", help="перезапустить VPN")
+    restart.set_defaults(func=cmd_restart)
+
+    ip = subparsers.add_parser("ip", help="внешний IP")
+    ip.set_defaults(func=cmd_ip)
+
+    log = subparsers.add_parser("log", help="журнал сервиса")
+    log.add_argument("-f", "--follow", action="store_true", help="следить за журналом")
+    log.add_argument("-n", "--lines", type=int, default=100, help="сколько строк показать")
+    log.set_defaults(func=cmd_log)
+
+    menu = subparsers.add_parser("menu", help="интерактивный выбор локации")
+    menu.set_defaults(func=cmd_menu)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

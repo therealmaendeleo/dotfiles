@@ -46,3 +46,13 @@ rofi/launchers/type-1/*
 rofi/launchers/type-1/shared/*
 !rofi/launchers/type-1/shared/colors.rasi
 !rofi/launchers/type-1/shared/fonts.rasi
+
+# BlancVPN: keep only utility code & docs without user data & secrets
+xray
+xray.version
+settings.json
+profiles.json
+config.json
+*.zip
+__pycache__/
+*.pyc

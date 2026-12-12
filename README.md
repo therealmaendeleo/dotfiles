@@ -44,3 +44,27 @@ vim +PlugInstall +qall
 # Full Firefox migration: close Firefox first, then run:
 ~/.local/bin/install-firefox-profile.sh --restore-all
 ```
+
+## Blanc VPN
+
+Исходники лежат в `~/.config/blanc/`, рабочие данные — в `~/.local/share/blanc/`.
+После checkout:
+
+```bash
+# Зависимости
+sudo pacman -S --needed python curl unzip iproute2 sudo
+
+# CLI + Xray 26.11.9 + первичный конфиг (подписка спросится один раз)
+ln -sfn "$HOME/.config/blanc/blanc" "$HOME/.local/bin/blanc"
+"$HOME/.config/blanc/setup.sh"
+
+# Системная часть: /usr/local/bin/xray, /etc/blanc, systemd, sudoers
+sudo "$HOME/.config/blanc/install.sh"
+
+# Запуск
+blanc on
+blanc status
+```
+
+`settings.json`, `profiles.json`, сгенерированные конфиги и бинарник Xray в git
+не коммитятся: там URL подписки, UUID и ключи.
