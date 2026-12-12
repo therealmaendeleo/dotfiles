@@ -64,19 +64,6 @@ if [ -f "$WALLPAPER" ]; then
     ln -sf "$WALLPAPER" "$HOME/.config/hypr/current_wallpaper.jpg"
 fi
 
-# 5. Надежный перезапуск swayosd-server (без проблемных флагов позиционирования)
-killall -9 swayosd-server 2>/dev/null
-sleep 0.3
-
-# Проверяем наличие кастомного файла стилей, иначе запускаем без него
-# if [ -f "$SWAYOSD_STYLE" ]; then
-#     nohup swayosd-server --style "$SWAYOSD_STYLE" >/dev/null 2>&1 &
-# else
-#     nohup swayosd-server >/dev/null 2>&1 &
-# fi
-
-nohup swayosd-server >/dev/null 2>&1 &
-
 # Сохраняем текущий режим для Vim и других утилит
 echo "$TARGET_MODE" > "$HOME/.config/hypr/current_theme_mode"
 
